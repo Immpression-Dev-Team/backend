@@ -34,11 +34,11 @@ dotenv.config();
 
 import cloudinary from 'cloudinary';
 
-// Import OAuth2Client from google-auth-library
-import { OAuth2Client } from 'google-auth-library';
-
-// Initialize Google OAuth client after other configurations
-const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+import {
+  verifyGoogleIdToken,
+  verifyAppleIdToken,
+  findOrCreateSocialUser,
+} from '../../services/socialAuth.js';
 import OTP from '../../models/otp.js';
 import ProfileViewModel from '../../models/profile-views.js';
 import { generateOtpEmailTemplate, generatePasswordResetEmailTemplate } from '../../utils/email.js';
@@ -1094,56 +1094,53 @@ router.post('/reset-password', async (req, res) => {
   }
 });
 
-// Route for Google login
+// Same response shape as /login so the app stores it the same way.
+function sendSocialLogin(response, user, isNewUser) {
+  const authToken = generateAuthToken(user._id);
+  setAuthCookies(response, authToken);
+  response.status(200).json({
+    success: true,
+    message: 'Login successful',
+    token: authToken,
+    user: { user },
+    isNewUser,
+  });
+}
+
+function socialLoginError(response, provider, error) {
+  console.error(`${provider} login error:`, error?.message || error);
+  const status = error?.status || 401;
+  response.status(status).json({
+    success: false,
+    error: status === 400 ? error.message : `Failed to sign in with ${provider}`,
+  });
+}
+
+// Sign in / sign up with Google (mobile). Body: { token: <Google ID token> }
 router.post('/google-login', async (request, response) => {
+  const { token } = request.body || {};
+  if (!token) return response.status(400).json({ success: false, error: 'Missing token' });
   try {
-    const { token } = request.body;
-    console.log('token', token);
-    // Verify the Google token
-    const ticket = await client.verifyIdToken({
-      idToken: token,
-      audience: process.env.GOOGLE_CLIENT_ID,
-    });
-
-    const { email, name, picture } = ticket.getPayload();
-
-    // Check if user exists
-    let user = await UserModel.findOne({ email });
-
-    if (!user) {
-      // Create new user if doesn't exist
-      user = await UserModel.create({
-        name,
-        email,
-        profilePictureLink: picture,
-        password: `GOOGLE_LOGIN_${Math.random().toString(36).slice(-8)}`, // Random password for Google users
-        isGoogleUser: true,
-      });
-    }
-
-    // Generate auth token
-    const authToken = generateAuthToken(user._id);
-
-    // Set auth cookies
-    setAuthCookies(response, authToken);
-
-    response.status(200).json({
-      success: true,
-      message: 'Google login successful',
-      token: authToken,
-      user: {
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        profilePictureLink: user.profilePictureLink,
-      },
-    });
+    const identity = await verifyGoogleIdToken(token);
+    const { user, isNewUser } = await findOrCreateSocialUser({ provider: 'google', ...identity });
+    sendSocialLogin(response, user, isNewUser);
   } catch (error) {
-    console.error('Google login error:', error);
-    response.status(500).json({
-      success: false,
-      error: 'Failed to login with Google',
-    });
+    socialLoginError(response, 'Google', error);
+  }
+});
+
+// Sign in / sign up with Apple (iOS). Body: { identityToken, fullName? }
+// Apple only shares the name on the very first sign-in, so the app sends it.
+router.post('/apple-login', async (request, response) => {
+  const { identityToken, fullName } = request.body || {};
+  if (!identityToken) return response.status(400).json({ success: false, error: 'Missing token' });
+  try {
+    const identity = await verifyAppleIdToken(identityToken);
+    const name = typeof fullName === 'string' ? fullName : '';
+    const { user, isNewUser } = await findOrCreateSocialUser({ provider: 'apple', ...identity, name });
+    sendSocialLogin(response, user, isNewUser);
+  } catch (error) {
+    socialLoginError(response, 'Apple', error);
   }
 });
 

@@ -60,6 +60,9 @@ const UserSchema = new Schema(
     },
 
     isGoogleUser: { type: Boolean, default: false },
+    googleUserId: { type: String, default: undefined, index: { unique: true, sparse: true } },
+    isAppleUser: { type: Boolean, default: false },
+    appleUserId: { type: String, default: undefined, index: { unique: true, sparse: true } },
     isVerified: { type: Boolean, default: false },
 
     stripeAccountId: { type: String, default: null },
