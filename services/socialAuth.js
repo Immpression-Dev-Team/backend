@@ -5,11 +5,13 @@ import { OAuth2Client } from 'google-auth-library';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import UserModel from '../models/users.js';
 
-// The mobile app requests ID tokens for the web client, so that's the
-// audience on both iOS and Android. GOOGLE_CLIENT_IDS (comma separated) can
-// add more without a code change.
+// Android ID tokens are issued for the web client; iOS ones for the iOS
+// client. GOOGLE_CLIENT_IDS (comma separated) can add more without a code
+// change.
 const GOOGLE_AUDIENCES = [
-  '633936981185-de39dtiqk9rntfsuo9foujo35igfugcs.apps.googleusercontent.com',
+  '633936981185-de39dtiqk9rntfsuo9foujo35igfugcs.apps.googleusercontent.com', // web
+  '633936981185-rvdeq4f6cic9tjiioudolv8i6f0aps8q.apps.googleusercontent.com', // iOS
+  '633936981185-qdf6bk6j2nc938mmbf0ehjid70isadt0.apps.googleusercontent.com', // Android
   ...(process.env.GOOGLE_CLIENT_ID ? [process.env.GOOGLE_CLIENT_ID] : []),
   ...(process.env.GOOGLE_CLIENT_IDS || '').split(',').map((s) => s.trim()).filter(Boolean),
 ];
