@@ -33,3 +33,24 @@ export function socialProviderLabel(user) {
   const names = [user?.isGoogleUser && 'Google', user?.isAppleUser && 'Apple'].filter(Boolean);
   return names.join(' or ') || 'Google or Apple';
 }
+
+// ---- Usernames (stored in `name`, shown as the artist/profile name) ----
+export const USERNAME_RULE = /^[A-Za-z0-9._]{4,30}$/;
+export const USERNAME_HINT = '4–30 characters: letters, numbers, periods and underscores.';
+
+// Someone else already using this name, ignoring letter case.
+export async function isUsernameTaken(username, excludeUserId) {
+  const query = { name: new RegExp(`^${escapeRegex(username)}$`, 'i') };
+  if (excludeUserId) query._id = { $ne: excludeUserId };
+  return !!(await UserModel.exists(query));
+}
+
+// "John Smith" / "john.smith@gmail.com" -> "johnsmith" (a starting point
+// for the username field; availability is checked separately).
+export function suggestUsername(name, email) {
+  const clean = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9._]/g, '');
+  let u = clean(name);
+  if (u.length < 4) u = clean(String(email || '').split('@')[0]);
+  if (u.length < 4) return '';
+  return u.slice(0, 30);
+}

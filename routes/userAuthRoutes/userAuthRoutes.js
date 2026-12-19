@@ -39,6 +39,9 @@ import {
   findUserByEmail,
   hasUsablePassword,
   socialProviderLabel,
+  USERNAME_RULE,
+  USERNAME_HINT,
+  isUsernameTaken,
 } from '../../utils/emailIdentity.js';
 import {
   verifyGoogleIdToken,
@@ -923,6 +926,13 @@ router.put('/update-profile', isUserAuthorized, async (req, res) => {
           error: 'Name must be between 4 and 30 characters',
         });
       }
+      // Names double as usernames: a new one must not belong to someone
+      // else. (Existing duplicates are left alone unless the name changes.)
+      const current = await UserModel.findById(userId).select('name').lean();
+      const changed = (current?.name || '').toLowerCase() !== updates.name.trim().toLowerCase();
+      if (changed && (await isUsernameTaken(updates.name.trim(), userId))) {
+        return res.status(409).json({ success: false, error: 'That name is taken.' });
+      }
     }
 
     // Bio length
@@ -1122,7 +1132,7 @@ router.post('/reset-password', async (req, res) => {
 });
 
 // Same response shape as /login so the app stores it the same way.
-function sendSocialLogin(response, user, isNewUser) {
+function sendSocialLogin(response, user, isNewUser, suggestedUsername) {
   const authToken = generateAuthToken(user._id);
   setAuthCookies(response, authToken);
   response.status(200).json({
@@ -1131,6 +1141,7 @@ function sendSocialLogin(response, user, isNewUser) {
     token: authToken,
     user: { user },
     isNewUser,
+    suggestedUsername,
   });
 }
 
@@ -1149,8 +1160,8 @@ router.post('/google-login', async (request, response) => {
   if (!token) return response.status(400).json({ success: false, error: 'Missing token' });
   try {
     const identity = await verifyGoogleIdToken(token);
-    const { user, isNewUser } = await findOrCreateSocialUser({ provider: 'google', ...identity });
-    sendSocialLogin(response, user, isNewUser);
+    const { user, isNewUser, suggestedUsername } = await findOrCreateSocialUser({ provider: 'google', ...identity });
+    sendSocialLogin(response, user, isNewUser, suggestedUsername);
   } catch (error) {
     socialLoginError(response, 'Google', error);
   }
@@ -1164,10 +1175,61 @@ router.post('/apple-login', async (request, response) => {
   try {
     const identity = await verifyAppleIdToken(identityToken);
     const name = typeof fullName === 'string' ? fullName : '';
-    const { user, isNewUser } = await findOrCreateSocialUser({ provider: 'apple', ...identity, name });
-    sendSocialLogin(response, user, isNewUser);
+    const { user, isNewUser, suggestedUsername } = await findOrCreateSocialUser({ provider: 'apple', ...identity, name });
+    sendSocialLogin(response, user, isNewUser, suggestedUsername);
   } catch (error) {
     socialLoginError(response, 'Apple', error);
+  }
+});
+
+// ---- "Set Up Your Profile" (mobile onboarding) ----
+
+// GET /username-available?username=foo -> { success, available, error? }
+router.get('/username-available', isUserAuthorized, async (request, response) => {
+  try {
+    const username = String(request.query.username || '').trim();
+    if (!USERNAME_RULE.test(username)) {
+      return response.json({ success: true, available: false, error: USERNAME_HINT });
+    }
+    const taken = await isUsernameTaken(username, request.user._id);
+    response.json({
+      success: true,
+      available: !taken,
+      ...(taken ? { error: 'That username is taken.' } : {}),
+    });
+  } catch (error) {
+    console.error('username-available error:', error);
+    response.status(500).json({ success: false, error: 'Internal Server Error' });
+  }
+});
+
+// POST /profile-setup { username } -> { success, user }
+// Finishes sign-up for email, Google and Apple accounts alike.
+router.post('/profile-setup', isUserAuthorized, async (request, response) => {
+  try {
+    const username = String(request.body?.username || '').trim();
+    if (!USERNAME_RULE.test(username)) {
+      return response.status(400).json({ success: false, error: USERNAME_HINT });
+    }
+    if (await isUsernameTaken(username, request.user._id)) {
+      return response.status(409).json({ success: false, error: 'That username is taken.' });
+    }
+
+    const user = await UserModel.findById(request.user._id);
+    if (!user) return response.status(404).json({ success: false, error: 'User not found' });
+
+    const isFirstSetup = !user.name;
+    user.name = username;
+    await user.save({ validateModifiedOnly: true });
+
+    if (isFirstSetup) {
+      notifyAdmins('newSignup', { name: user.name, email: user.email });
+    }
+
+    response.json({ success: true, user });
+  } catch (error) {
+    console.error('profile-setup error:', error);
+    response.status(500).json({ success: false, error: 'Internal Server Error' });
   }
 });
 

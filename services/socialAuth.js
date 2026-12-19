@@ -1,10 +1,9 @@
 // Sign in with Google / Sign in with Apple for the mobile app.
 // Verifies the provider's ID token, then finds or creates the matching user.
-import crypto from 'crypto';
 import { OAuth2Client } from 'google-auth-library';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import UserModel from '../models/users.js';
-import { findUserByEmail } from '../utils/emailIdentity.js';
+import { findUserByEmail, suggestUsername } from '../utils/emailIdentity.js';
 
 // Android ID tokens are issued for the web client; iOS ones for the iOS
 // client. GOOGLE_CLIENT_IDS (comma separated) can add more without a code
@@ -40,18 +39,11 @@ export async function verifyAppleIdToken(identityToken) {
   };
 }
 
-// The user model requires names of 4–30 characters.
-function fitName(name, email) {
-  let n = String(name || '').replace(/\s+/g, ' ').trim();
-  if (n.length < 4) n = (email || '').split('@')[0].replace(/[._-]+/g, ' ').trim();
-  if (n.length < 4) n = `${n || 'Artist'} ${crypto.randomInt(1000, 9999)}`.trim();
-  return n.slice(0, 30).trim();
-}
-
 /**
  * Finds the user for a verified social identity, linking it to an existing
  * account with the same email, or creates a new one.
- * Returns { user, isNewUser }.
+ * New accounts have no name yet: the app's "Set Up Your Profile" screen
+ * asks for a username. Returns { user, isNewUser, suggestedUsername }.
  */
 export async function findOrCreateSocialUser({ provider, email, name, picture, providerId }) {
   const idField = provider === 'apple' ? 'appleUserId' : 'googleUserId';
@@ -69,11 +61,10 @@ export async function findOrCreateSocialUser({ provider, email, name, picture, p
       user.password = undefined;
       user.isVerified = true;
     }
-    if (!user.name) user.name = fitName(name, email || user.email);
     if (providerId && user[idField] !== providerId) user[idField] = providerId;
     if (!user[flagField]) user[flagField] = true;
     if (user.isModified()) await user.save({ validateModifiedOnly: true });
-    return { user, isNewUser: !user.accountType };
+    return { user, isNewUser: !user.name, suggestedUsername: suggestUsername(name, user.email) };
   }
 
   if (!email) {
@@ -84,12 +75,11 @@ export async function findOrCreateSocialUser({ provider, email, name, picture, p
   }
 
   const created = await UserModel.create({
-    name: fitName(name, email),
     email,
     ...(picture ? { profilePictureLink: picture } : {}),
     [idField]: providerId,
     [flagField]: true,
     isVerified: true,
   });
-  return { user: created, isNewUser: true };
+  return { user: created, isNewUser: true, suggestedUsername: suggestUsername(name, email) };
 }
