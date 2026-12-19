@@ -35,6 +35,12 @@ dotenv.config();
 import cloudinary from 'cloudinary';
 
 import {
+  normalizeEmail,
+  findUserByEmail,
+  hasUsablePassword,
+  socialProviderLabel,
+} from '../../utils/emailIdentity.js';
+import {
   verifyGoogleIdToken,
   verifyAppleIdToken,
   findOrCreateSocialUser,
@@ -60,7 +66,8 @@ const router = express.Router();
 // Route for OTP request
 router.post('/request-otp', otpRateLimiter, async (request, response) => {
   try {
-    const { email, password } = request.body;
+    const { password } = request.body;
+    const email = normalizeEmail(request.body.email);
 
     if (!email || !isValidEmail(email)) {
       return response
@@ -74,12 +81,14 @@ router.post('/request-otp', otpRateLimiter, async (request, response) => {
         .json({ success: false, message: 'Please input password' });
     }
 
-    const existingUser = await UserModel.findOne({ email });
+    const existingUser = await findUserByEmail(email, { withPassword: true });
     if (existingUser?.isVerified) {
-      return response.status(409).json({
-        success: false,
-        message: 'Email already registered. Please Login.',
-      });
+      // Same email = same account. Accounts made with Google/Apple can add a
+      // password through "Forgot Password".
+      const message = hasUsablePassword(existingUser)
+        ? 'Email already registered. Please Login.'
+        : `This email is already registered with ${socialProviderLabel(existingUser)}. Sign in with ${socialProviderLabel(existingUser)}, or use "Forgot Password" to add a password to that account.`;
+      return response.status(409).json({ success: false, message });
     }
 
     const otp = Math.floor(1000 + Math.random() * 9000).toString();
@@ -95,13 +104,17 @@ router.post('/request-otp', otpRateLimiter, async (request, response) => {
     const html = generateOtpEmailTemplate(otp, email);
     await sendEmail(email, 'Registration OTP', html);
 
+    const hashedPassword = await bcrypt.hash(password, saltRounds);
     if (!existingUser) {
-      const hashedPassword = await bcrypt.hash(password, saltRounds);
       await UserModel.create({
         email,
         password: hashedPassword,
         isGoogleUser: false, // Explicitly set to false for email/password users
       });
+    } else {
+      // Unverified sign-up restarted: use the password from this attempt.
+      existingUser.password = hashedPassword;
+      await existingUser.save({ validateModifiedOnly: true });
     }
 
     return response.status(200).json({
@@ -120,7 +133,8 @@ router.post('/request-otp', otpRateLimiter, async (request, response) => {
 
 router.post('/verify-otp', async (request, response) => {
   try {
-    const { email, otp } = request.body;
+    const { otp } = request.body;
+    const email = normalizeEmail(request.body.email);
 
     if (!email || !otp) {
       return response
@@ -144,7 +158,7 @@ router.post('/verify-otp', async (request, response) => {
         .json({ success: false, message: 'Invalid OTP' });
     }
 
-    const user = await UserModel.findOne({ email });
+    const user = await findUserByEmail(email);
     if (!user) {
       return response
         .status(404)
@@ -174,7 +188,8 @@ router.post('/verify-otp', async (request, response) => {
 // Route to fcomplete user signup
 router.post('/signup', async (request, response) => {
   try {
-    const { name, email } = request.body;
+    const { name } = request.body;
+    const email = normalizeEmail(request.body.email);
 
     // Validate input
     if (!name || !email) {
@@ -184,7 +199,7 @@ router.post('/signup', async (request, response) => {
     }
 
     // Check if user already exists
-    const existingUser = await UserModel.findOne({ email });
+    const existingUser = await findUserByEmail(email);
     if (!existingUser) {
       return response
         .status(404)
@@ -226,7 +241,8 @@ router.post('/signup', async (request, response) => {
 // Route for user login
 router.post('/login', async (request, response) => {
   try {
-    const { email, password } = request.body;
+    const { password } = request.body;
+    const email = normalizeEmail(request.body.email);
 
     if (!email || !password) {
       return response
@@ -234,7 +250,7 @@ router.post('/login', async (request, response) => {
         .json({ success: false, error: 'Email and password are required' });
     }
 
-    const user = await UserModel.findOne({ email }).select('+password');
+    const user = await findUserByEmail(email, { withPassword: true });
 
     if (!user) {
       return response
@@ -242,7 +258,14 @@ router.post('/login', async (request, response) => {
         .json({ success: false, error: 'User not found' });
     }
 
-    // const isPasswordCorrect = await compare(password, user.password);
+    if (!hasUsablePassword(user)) {
+      const via = socialProviderLabel(user);
+      return response.status(401).json({
+        success: false,
+        error: `This account uses ${via} sign-in. Continue with ${via}, or use "Forgot Password" to add a password.`,
+      });
+    }
+
     const isPasswordCorrect = await bcrypt.compare(password, user.password);
 
     if (!isPasswordCorrect) {
@@ -883,7 +906,8 @@ router.put('/update-profile', isUserAuthorized, async (req, res) => {
           .status(400)
           .json({ success: false, error: 'Invalid email address format' });
       }
-      const existing = await UserModel.findOne({ email: updates.email });
+      updates.email = normalizeEmail(updates.email);
+      const existing = await findUserByEmail(updates.email);
       if (existing && existing._id.toString() !== userId.toString()) {
         return res
           .status(400)
@@ -1018,13 +1042,13 @@ router.patch('/update-password', isUserAuthorized, async (req, res) => {
 
 router.post('/forgot-password', async (req, res) => {
   try {
-    const { email } = req.body;
+    const email = normalizeEmail(req.body.email);
 
     if (!email) {
       return res.status(400).json({ success: false, error: 'Email is required' });
     }
 
-    const user = await UserModel.findOne({ email });
+    const user = await findUserByEmail(email);
 
     // Always respond success to avoid leaking which emails exist
     if (!user) {
@@ -1060,7 +1084,8 @@ router.post('/forgot-password', async (req, res) => {
 
 router.post('/reset-password', async (req, res) => {
   try {
-    const { email, otp, newPassword } = req.body;
+    const { otp, newPassword } = req.body;
+    const email = normalizeEmail(req.body.email);
 
     if (!email || !otp || !newPassword) {
       return res.status(400).json({ success: false, error: 'Email, OTP, and new password are required' });
@@ -1076,14 +1101,16 @@ router.post('/reset-password', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Invalid reset code' });
     }
 
-    const user = await UserModel.findOne({ email });
+    const user = await findUserByEmail(email);
     if (!user) {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
 
     const saltRounds = 10;
     user.password = await bcrypt.hash(newPassword, saltRounds);
-    await user.save();
+    // The emailed code proves they own the address.
+    user.isVerified = true;
+    await user.save({ validateModifiedOnly: true });
 
     await OTP.deleteOne({ email });
 

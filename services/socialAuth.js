@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { OAuth2Client } from 'google-auth-library';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import UserModel from '../models/users.js';
+import { findUserByEmail } from '../utils/emailIdentity.js';
 
 // Android ID tokens are issued for the web client; iOS ones for the iOS
 // client. GOOGLE_CLIENT_IDS (comma separated) can add more without a code
@@ -57,22 +58,22 @@ export async function findOrCreateSocialUser({ provider, email, name, picture, p
   const flagField = provider === 'apple' ? 'isAppleUser' : 'isGoogleUser';
 
   let user = providerId ? await UserModel.findOne({ [idField]: providerId }) : null;
-  // Existing emails aren't always stored lowercase.
-  if (!user && email) {
-    const escaped = email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    user = await UserModel.findOne({ email: new RegExp(`^${escaped}$`, 'i') });
-  }
+  // Same email = same account, whether it was made with a password, Google
+  // or Apple.
+  if (!user && email) user = await findUserByEmail(email);
 
   if (user) {
-    const updates = {};
-    if (providerId && user[idField] !== providerId) updates[idField] = providerId;
-    if (!user[flagField]) updates[flagField] = true;
-    if (!user.isVerified) updates.isVerified = true;
-    if (Object.keys(updates).length) {
-      Object.assign(user, updates);
-      await user.save({ validateModifiedOnly: true });
+    if (!user.isVerified) {
+      // An email sign-up that never confirmed its code: whoever started it
+      // hasn't proven they own the address, so drop their password.
+      user.password = undefined;
+      user.isVerified = true;
     }
-    return { user, isNewUser: false };
+    if (!user.name) user.name = fitName(name, email || user.email);
+    if (providerId && user[idField] !== providerId) user[idField] = providerId;
+    if (!user[flagField]) user[flagField] = true;
+    if (user.isModified()) await user.save({ validateModifiedOnly: true });
+    return { user, isNewUser: !user.accountType };
   }
 
   if (!email) {
